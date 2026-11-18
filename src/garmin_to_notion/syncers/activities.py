@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import logging
 from datetime import datetime, timedelta
 
@@ -206,6 +208,7 @@ def sync_activities(
     created, updated, skipped = 0, 0, 0
 
     for activity in activities:
+        time.sleep(0.4)
         activity_name = activity.get("activityName", "Unnamed Activity")
         activity_type, _ = format_activity_type(
             activity.get("activityType", {}).get("typeKey", "Unknown"),

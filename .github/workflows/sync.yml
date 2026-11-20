@@ -38,6 +38,14 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Seed Garmin tokenstore from secret
+        env:
+          GARMIN_TOKENS: ${{ secrets.GARMIN_TOKENS }}
+        run: |
+          if [ ! -f ~/.garmin_tokens/oauth1_token.json ] && [ -n "$GARMIN_TOKENS" ]; then
+            python -c "import os, garth; c = garth.Client(); c.loads(os.environ['GARMIN_TOKENS']); c.dump(os.path.expanduser('~/.garmin_tokens'))"
+          fi
+
       - name: Run sync
         env:
           GARMIN_EMAIL: ${{ secrets.GARMIN_EMAIL }}

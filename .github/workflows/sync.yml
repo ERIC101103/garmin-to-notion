@@ -5,6 +5,10 @@ on:
     - cron: '0 20 * * *'
   workflow_dispatch:
 
+concurrency:
+  group: garmin-sync
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -24,27 +28,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pip-
 
-      - name: Restore Garmin tokens
-        uses: actions/cache@v4
-        id: garmin-tokens
-        with:
-          path: ~/.garmin_tokens
-          key: garmin-tokens-${{ github.run_id }}
-          restore-keys: |
-            garmin-tokens-
-
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-
-      - name: Seed Garmin tokenstore from secret
-        env:
-          GARMIN_TOKENS: ${{ secrets.GARMIN_TOKENS }}
-        run: |
-          if [ ! -f ~/.garmin_tokens/oauth1_token.json ] && [ -n "$GARMIN_TOKENS" ]; then
-            python -c "import os, garth; c = garth.Client(); c.loads(os.environ['GARMIN_TOKENS']); c.dump(os.path.expanduser('~/.garmin_tokens'))"
-          fi
 
       - name: Run sync
         env:
@@ -58,3 +45,4 @@ jobs:
           GARMIN_ACTIVITIES_FETCH_LIMIT: ${{ vars.GARMIN_ACTIVITIES_FETCH_LIMIT || '1000' }}
           PYTHONPATH: src
         run: python -m garmin_to_notion all
+

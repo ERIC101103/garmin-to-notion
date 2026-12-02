@@ -80,7 +80,7 @@ def main() -> None:
         sync_summary(notion, settings)
         return
 
-    from garmin_to_notion.clients import init_clients
+    from garmin_to_notion.clients import init_clients, is_rate_limited, save_garmin_tokens
     from garmin_to_notion.syncers.activities import sync_activities
     from garmin_to_notion.syncers.daily_steps import sync_daily_steps
     from garmin_to_notion.syncers.personal_records import sync_personal_records
@@ -111,17 +111,28 @@ def main() -> None:
 
     commands = list(sync_map.keys()) if args.command == "all" else [args.command]
 
-    for cmd in commands:
-        if not db_check.get(cmd):
-            logger.info("Skipping %s (no database ID configured)", cmd)
-            continue
+    failed = False
+    try:
+        for cmd in commands:
+            if not db_check.get(cmd):
+                logger.info("Skipping %s (no database ID configured)", cmd)
+                continue
+            try:
+                logger.info("Starting %s sync...", cmd)
+                sync_map[cmd]()
+            except Exception as e:
+                failed = True
+                logger.error("Error during %s sync: %s", cmd, e, exc_info=args.verbose)
+                if is_rate_limited(e) or args.command != "all":
+                    break
+    finally:
         try:
-            logger.info("Starting %s sync...", cmd)
-            sync_map[cmd]()
-        except Exception as e:
-            logger.error("Error during %s sync: %s", cmd, e, exc_info=args.verbose)
-            if args.command != "all":
-                sys.exit(1)
+            save_garmin_tokens(clients.garmin)
+        except Exception:
+            logger.exception("Could not save refreshed Garmin tokens")
+            failed = True
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

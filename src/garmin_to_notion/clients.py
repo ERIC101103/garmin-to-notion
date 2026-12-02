@@ -7,6 +7,9 @@ import json
 import logging
 import os
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from functools import wraps
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +21,63 @@ from garmin_to_notion.config import Settings
 logger = logging.getLogger(__name__)
 
 TOKENSTORE_DIR = Path(os.getenv("GARMIN_TOKENSTORE", "~/.garmin_tokens")).expanduser()
+
+
+def is_rate_limited(error: Exception) -> bool:
+    """Recognize HTTP 429 even when a client library wraps the original error."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        response = getattr(error, "response", None)
+        if getattr(response, "status_code", None) == 429 or getattr(error, "status", None) == 429:
+            return True
+        if "TooManyRequests" in type(error).__name__ or "rate limit" in str(error).lower() or "429" in str(error):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def _retry_delay(error: Exception, attempt: int) -> float:
+    response = getattr(error, "response", None)
+    header = getattr(response, "headers", {}).get("Retry-After") if response is not None else None
+    if header:
+        try:
+            delay = float(header)
+        except ValueError:
+            try:
+                delay = (parsedate_to_datetime(header) - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                delay = 0
+        # Never retry sooner than Garmin requests; fail instead of waiting indefinitely.
+        if delay > 300:
+            return -1
+        return max(delay, 1)
+    return 60 * (2 ** attempt)
+
+
+def _install_rate_limit_retry(garmin: GarminClient) -> None:
+    original = garmin.garth.connectapi
+
+    @wraps(original)
+    def request(*args, **kwargs):
+        for attempt in range(3):
+            try:
+                return original(*args, **kwargs)
+            except Exception as error:
+                if not is_rate_limited(error) or attempt == 2:
+                    raise
+                delay = _retry_delay(error, attempt)
+                if delay < 0:
+                    raise
+                logger.warning("Garmin rate limit reached; retrying in %.0f seconds", delay)
+                time.sleep(delay)
+    garmin.garth.connectapi = request
+
+
+def save_garmin_tokens(garmin: GarminClient) -> None:
+    """Persist current tokens, including any OAuth2 refresh during the run."""
+    TOKENSTORE_DIR.mkdir(parents=True, exist_ok=True)
+    garmin.garth.dump(str(TOKENSTORE_DIR))
 
 
 @dataclass
@@ -89,6 +149,7 @@ def _init_garmin_with_tokens(tokens: dict) -> GarminClient:
     garmin.garth.oauth2_token = garth.sso.OAuth2Token(
         **{k: v for k, v in oauth2.items() if k in garth.sso.OAuth2Token.__dataclass_fields__}
     )
+    _install_rate_limit_retry(garmin)
 
     # Load profile (socialProfile works with OAuth2 bearer tokens)
     try:
@@ -97,8 +158,8 @@ def _init_garmin_with_tokens(tokens: dict) -> GarminClient:
             garmin.display_name = profile.get("displayName")
             garmin.full_name = profile.get("fullName", profile.get("displayName"))
     except Exception:
-        garmin.display_name = None
-        garmin.full_name = None
+        # A failed profile request does not prove that cached tokens are valid.
+        raise
 
     # Load settings
     try:
@@ -107,7 +168,9 @@ def _init_garmin_with_tokens(tokens: dict) -> GarminClient:
             garmin.unit_system = settings["userData"].get("measurementSystem")
         else:
             garmin.unit_system = None
-    except Exception:
+    except Exception as e:
+        if is_rate_limited(e):
+            raise
         garmin.unit_system = None
 
     return garmin
@@ -117,33 +180,37 @@ def init_clients(settings: Settings) -> Clients:
     """Initialize and authenticate both Garmin and Notion clients.
 
     Auth priority:
-    1. GARMIN_TOKENS env var (base64 JSON bundle from browser_login.py)
-    2. Cached tokens on disk (~/.garmin_tokens)
+    1. Cached tokens on disk (~/.garmin_tokens)
+    2. GARMIN_TOKENS env var (base64 JSON bundle from browser_login.py)
     3. Fresh credential login with retry + backoff (last resort)
     """
     logger.info("Authenticating with Garmin Connect...")
 
-    # 1. Try GARMIN_TOKENS env var
-    tokens = _load_tokens_from_env()
-    if tokens:
-        try:
-            garmin = _init_garmin_with_tokens(tokens)
-            logger.info("Garmin auth successful (GARMIN_TOKENS secret, user: %s)", garmin.display_name)
-            _save_tokens_to_disk(tokens)
-            return Clients(garmin=garmin, notion=NotionClient(auth=settings.notion_token))
-        except Exception as e:
-            logger.warning("GARMIN_TOKENS failed: %s", e)
-
-    # 2. Try cached tokens on disk
+    # Prefer the last refreshed disk cache over the original secret.
     tokens = _load_tokens_from_disk()
     if tokens:
         try:
             garmin = _init_garmin_with_tokens(tokens)
-            logger.info("Garmin auth successful (cached tokens, user: %s)", garmin.display_name)
-            _save_tokens_to_disk(tokens)
+            logger.info("Garmin auth successful (cached tokens)")
+            save_garmin_tokens(garmin)
             return Clients(garmin=garmin, notion=NotionClient(auth=settings.notion_token))
         except Exception as e:
-            logger.warning("Cached tokens failed: %s", e)
+            if is_rate_limited(e):
+                raise
+            logger.warning("Cached tokens failed; trying configured credentials")
+
+    # 2. Try GARMIN_TOKENS env var
+    tokens = _load_tokens_from_env()
+    if tokens:
+        try:
+            garmin = _init_garmin_with_tokens(tokens)
+            logger.info("Garmin auth successful (GARMIN_TOKENS secret)")
+            save_garmin_tokens(garmin)
+            return Clients(garmin=garmin, notion=NotionClient(auth=settings.notion_token))
+        except Exception as e:
+            if is_rate_limited(e):
+                raise
+            logger.warning("GARMIN_TOKENS failed; trying credential login")
 
     # 3. Fresh login with retry (last resort)
     max_retries = 3
@@ -151,6 +218,7 @@ def init_clients(settings: Settings) -> Clients:
         try:
             garmin = GarminClient(settings.garmin_email, settings.garmin_password)
             garmin.login()
+            _install_rate_limit_retry(garmin)
             logger.info("Garmin auth successful (fresh login)")
             # Save garth tokens for next time
             try:
@@ -165,9 +233,8 @@ def init_clients(settings: Settings) -> Clients:
                 logger.warning("Rate limited (attempt %d/%d), waiting %ds...", attempt, max_retries, wait)
                 time.sleep(wait)
             else:
-                logger.error("Failed to authenticate (attempt %d/%d): %s", attempt, max_retries, e)
-                if attempt == max_retries:
-                    raise SystemExit(1) from e
+                logger.error("Failed to authenticate (attempt %d/%d)", attempt, max_retries)
+                raise SystemExit(1) from e
 
 
 def init_notion_only(settings: Settings) -> NotionClient:

@@ -10,6 +10,7 @@ from garminconnect import Garmin as GarminClient
 from notion_client import Client as NotionClient
 
 from garmin_to_notion.config import Settings
+from garmin_to_notion.clients import is_rate_limited
 from garmin_to_notion.formatters import format_duration
 from garmin_to_notion.notion_helpers import fetch_all_pages, get_prop
 
@@ -92,7 +93,9 @@ def _get_sleep_range(
             data = garmin.get_sleep_data(date_str)
             if data and data.get("dailySleepDTO"):
                 results.append(data)
-        except Exception:
+        except Exception as e:
+            if is_rate_limited(e):
+                raise
             logger.debug("No sleep data for %s", date_str)
         if (i + 1) % 100 == 0:
             logger.info(
@@ -235,7 +238,9 @@ def sync_sleep(
             data = garmin.get_sleep_data(date_str)
             if not data or not data.get("dailySleepDTO"):
                 continue
-        except Exception:
+        except Exception as e:
+            if is_rate_limited(e):
+                raise
             continue
 
         new_props = _build_properties(data, settings)

@@ -19,6 +19,9 @@ from notion_client import Client as NotionClient
 from garmin_to_notion.config import Settings
 
 logger = logging.getLogger(__name__)
+# The upstream library logs full login URLs, which can contain one-time tickets.
+# Report failures ourselves without emitting those URLs in GitHub Actions logs.
+logging.getLogger("garminconnect").setLevel(logging.CRITICAL)
 
 TOKENSTORE_DIR = Path(os.getenv("GARMIN_TOKENSTORE", "~/.garmin_tokens")).expanduser()
 

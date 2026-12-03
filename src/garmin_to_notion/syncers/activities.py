@@ -201,8 +201,11 @@ def sync_activities(
     notion: NotionClient,
     settings: Settings,
 ) -> None:
-    """Sync all Garmin activities to the Notion Activities database."""
-    activities = garmin.get_activities(0, settings.fetch_limit)
+    """Sync Garmin activities in the configured date window."""
+    today = datetime.now(tz=settings.timezone).date()
+    start = today - timedelta(days=settings.days_back - 1)
+    activities = garmin.get_activities_by_date(start.isoformat(), today.isoformat())
+    logger.info("Garmin activity window: %s to %s", start, today)
     logger.info("Fetched %d activities from Garmin", len(activities))
 
     created, updated, skipped = 0, 0, 0

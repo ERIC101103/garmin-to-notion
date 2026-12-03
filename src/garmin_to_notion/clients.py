@@ -90,17 +90,45 @@ class Clients:
 
 
 def _load_tokens_from_env() -> dict | None:
-    """Load OAuth tokens from GARMIN_TOKENS env var (base64 JSON bundle)."""
+    """Load the OAuth1/OAuth2 bundle supplied as GARMIN_TOKENS."""
     raw = os.getenv("GARMIN_TOKENS", "").strip()
     if not raw:
         return None
+
+    # Accept both the base64 line and the labeled block from browser_login.py.
+    _, label, output = raw.partition("GARMIN_TOKENS for GitHub secret:")
+    if label:
+        lines = output.lstrip().splitlines()
+        if lines and lines[0].strip() == "=" * 50:
+            lines = lines[1:]
+        bundle_lines = []
+        for line in lines:
+            if line.strip() == "=" * 50:
+                break
+            bundle_lines.append(line)
+        raw = "".join(bundle_lines)
+
     try:
-        data = json.loads(base64.b64decode(raw))
-        if "oauth1" in data and "oauth2" in data:
+        if not raw.startswith("{"):
+            raw = base64.b64decode("".join(raw.split()), validate=True).decode("utf-8")
+        data = json.loads(raw)
+        if (
+            isinstance(data, dict)
+            and isinstance(data.get("oauth1"), dict)
+            and isinstance(data.get("oauth2"), dict)
+            and data["oauth1"].get("oauth_token")
+            and data["oauth1"].get("oauth_token_secret")
+            and data["oauth2"].get("access_token")
+            and data["oauth2"].get("refresh_token")
+        ):
             return data
-    except Exception as e:
-        logger.warning("Failed to decode GARMIN_TOKENS: %s", e)
-    return None
+    except ValueError:
+        pass
+
+    raise SystemExit(
+        "GARMIN_TOKENS is invalid. Set the GitHub Actions secret to the base64 "
+        "OAuth1/OAuth2 bundle printed by scripts/browser_login.py."
+    )
 
 
 def _load_tokens_from_disk() -> dict | None:

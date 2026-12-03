@@ -2,7 +2,8 @@ name: Garmin to Notion Sync
 
 on:
   schedule:
-    - cron: '0 20 * * *'
+    - cron: '17 * * * *'  # Hourly during the backfill window
+    - cron: '0 20 * * *'  # Daily at 20:00 UTC
   workflow_dispatch:
 
 concurrency:
@@ -10,7 +11,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      days_back: ${{ steps.window.outputs.days_back }}
+    steps:
+      - name: Select sync window
+        id: window
+        env:
+          BACKFILL_UNTIL: ${{ vars.GARMIN_BACKFILL_UNTIL_UTC }}
+          CRON: ${{ github.event.schedule }}
+        run: |
+          backfill_until=0
+          if [[ -n "$BACKFILL_UNTIL" ]]; then
+            backfill_until=$(date -u -d "$BACKFILL_UNTIL" +%s)
+          fi
+
+          days_back=0
+          if (( $(date -u +%s) < backfill_until )); then
+            if [[ "$CRON" != '0 20 * * *' ]]; then
+              days_back=90
+            fi
+          elif [[ "$CRON" != '17 * * * *' ]]; then
+            days_back=3
+          fi
+
+          echo "Selected lookback: $days_back days (0 means skipped)"
+          echo "days_back=$days_back" >> "$GITHUB_OUTPUT"
+
   sync:
+    needs: plan
+    if: needs.plan.outputs.days_back != '0'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,8 +72,6 @@ jobs:
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           GARMIN_TOKENSTORE: ~/.garmin_tokens
           TIMEZONE: ${{ vars.TIMEZONE || 'UTC' }}
-          GARMIN_DAYS_BACK: ${{ vars.GARMIN_DAYS_BACK || '30' }}
-          GARMIN_ACTIVITIES_FETCH_LIMIT: ${{ vars.GARMIN_ACTIVITIES_FETCH_LIMIT || '1000' }}
+          GARMIN_DAYS_BACK: ${{ needs.plan.outputs.days_back }}
           PYTHONPATH: src
         run: python -m garmin_to_notion all
-

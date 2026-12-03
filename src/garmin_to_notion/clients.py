@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from garminconnect import Garmin as GarminClient
-from notion_client import Client as NotionClient
+from notion_client import Client as BaseNotionClient
+from notion_client.errors import HTTPResponseError
 
 from garmin_to_notion.config import Settings
 
@@ -42,7 +43,10 @@ def is_rate_limited(error: Exception) -> bool:
 
 def _retry_delay(error: Exception, attempt: int) -> float:
     response = getattr(error, "response", None)
-    header = getattr(response, "headers", {}).get("Retry-After") if response is not None else None
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        headers = getattr(error, "headers", None)
+    header = headers.get("Retry-After") if headers is not None else None
     if header:
         try:
             delay = float(header)
@@ -56,6 +60,23 @@ def _retry_delay(error: Exception, attempt: int) -> float:
             return -1
         return max(delay, 1)
     return 60 * (2 ** attempt)
+
+
+class NotionClient(BaseNotionClient):
+    """Retry requests that Notion explicitly rejects with HTTP 429."""
+
+    def request(self, *args, **kwargs):
+        for attempt in range(3):
+            try:
+                return super().request(*args, **kwargs)
+            except HTTPResponseError as error:
+                if error.status != 429 or attempt == 2:
+                    raise
+                delay = _retry_delay(error, attempt)
+                if delay < 0:
+                    raise
+                logger.warning("Notion rate limit reached; retrying in %.0f seconds", delay)
+                time.sleep(delay)
 
 
 def _install_rate_limit_retry(garmin: GarminClient) -> None:
